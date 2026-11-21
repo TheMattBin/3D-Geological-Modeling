@@ -1,177 +1,177 @@
-import numpy as np
-import pandas as pd
-import numpy.ma as ma
+"""Example 3D geological voxel modeling workflow for Hong Kong offshore boreholes."""
 
-import rasterio
+from __future__ import annotations
+
 import netCDF4
-
+import numpy as np
+import numpy.ma as ma
+import pandas as pd
+import rasterio
 from scipy.stats import entropy
 from sklearn import neighbors
 from sklearn.metrics import confusion_matrix
 
+from src.modeling.voxel_modeling import ESRI_HK1980_PE_STRING
 
 # --- Constants and file paths ---
-HK_MODEL_PATH = 'HK_BH_model.csv'
-SEABED_RASTER_PATH = 'seabed_no_hk.tif'
-SHENZHEN_RASTER_PATH = 'ShenzhenArea_PolygonToRaster1.tif'
+HK_MODEL_PATH = "HK_BH_model.csv"
+SEABED_RASTER_PATH = "seabed_no_hk.tif"
+SHENZHEN_RASTER_PATH = "ShenzhenArea_PolygonToRaster1.tif"
 VOXEL_DIST = 100
 N_NEIGHBORS = 15
 
 
-def voxel_model(df, dist):
+def voxel_model(
+    df: pd.DataFrame,
+    dist: float,
+    seabed_raster_path: str = SEABED_RASTER_PATH,
+    shenzhen_raster_path: str = SHENZHEN_RASTER_PATH,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
     # Build lithology point cloud
-    litoPoints = []
-    for _, values in df.iterrows():
-        wellX, wellY = values.Easting, values.Northing
-        wellXY = [wellX, wellY]
-        top = values['Ground Level'] - values['Depth Top']
-        base = values['Ground Level'] - values['Depth Base']
-        litoPoints.append(wellXY + [top, values['Legend Code']])
-        litoPoints.append(wellXY + [base, values['Legend Code']])
-        litoLength = top - base
-        if litoLength < 1:
-            # Add midpoint if very thin
-            midPoint = wellXY + [top - litoLength / 2, values['Legend Code']]
-            litoPoints.append(midPoint)
+    lito_points: list[list[float]] = []
+    for easting, northing, gl, depth_top, depth_base, legend_code in zip(
+        df["Easting"],
+        df["Northing"],
+        df["Ground Level"],
+        df["Depth Top"],
+        df["Depth Base"],
+        df["Legend Code"],
+        strict=True,
+    ):
+        top = gl - depth_top
+        base = gl - depth_base
+        lito_points.append([easting, northing, top, legend_code])
+        lito_points.append([easting, northing, base, legend_code])
+        lito_length = top - base
+        if lito_length < 1:
+            lito_points.append([easting, northing, top - lito_length / 2, legend_code])
         else:
-            npoints = int(litoLength)
+            npoints = int(lito_length)
             for point in range(1, npoints + 1):
-                z = top - litoLength * point / (npoints + 1)
-                litoPoints.append(wellXY + [z, values['Legend Code']])
+                z = top - lito_length * point / (npoints + 1)
+                lito_points.append([easting, northing, z, legend_code])
 
-    litoNp = np.array(litoPoints)
-    coor_trans = np.hstack((litoNp[:, :2] / dist, litoNp[:, 2].reshape(-1, 1)))
-    soil_class = litoNp[:, 3]
+    lito_np = np.asarray(lito_points, dtype=float)
+    coor_trans = np.hstack((lito_np[:, :2] / dist, lito_np[:, 2:3]))
+    soil_class = lito_np[:, 3]
 
     # Fit kNN classifier
-    clf = neighbors.KNeighborsClassifier(N_NEIGHBORS, weights='distance')
+    clf = neighbors.KNeighborsClassifier(N_NEIGHBORS, weights="distance")
     clf.fit(coor_trans, soil_class)
 
     # Define voxel grid
-    x_min, x_max = litoNp[:, 0].min() - 1, litoNp[:, 0].max() + 1
-    y_min, y_max = litoNp[:, 1].min() - 1, litoNp[:, 1].max() + 1
-    z_min, z_max = litoNp[:, 2].min() - 1, litoNp[:, 2].max() + 1
-    vertexCols = np.arange(x_min, x_max, 500)
-    vertexRows = np.arange(y_min, y_max, 500)
-    vertexLays = np.arange(z_max, z_min, -1)
-    cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-    cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-    cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-    nCols, nRows, nLays = cellCols.shape[0], cellRows.shape[0], cellLays.shape[0]
+    x_min, x_max = lito_np[:, 0].min() - 1, lito_np[:, 0].max() + 1
+    y_min, y_max = lito_np[:, 1].min() - 1, lito_np[:, 1].max() + 1
+    z_min, z_max = lito_np[:, 2].min() - 1, lito_np[:, 2].max() + 1
+    vertex_cols = np.arange(x_min, x_max, 500)
+    vertex_rows = np.arange(y_min, y_max, 500)
+    vertex_lays = np.arange(z_max, z_min, -1)
+    cell_cols = (vertex_cols[1:] + vertex_cols[:-1]) / 2
+    cell_rows = (vertex_rows[1:] + vertex_rows[:-1]) / 2
+    cell_lays = (vertex_lays[1:] + vertex_lays[:-1]) / 2
+    n_cols, n_rows, n_lays = cell_cols.shape[0], cell_rows.shape[0], cell_lays.shape[0]
 
-    litoMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-    ProbMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
+    # Batched voxel predictions
+    xq = np.empty((n_lays, n_rows, n_cols, 3))
+    xq[..., 0] = (cell_cols / dist)[None, None, :]
+    xq[..., 1] = (cell_rows / dist)[None, :, None]
+    xq[..., 2] = cell_lays[:, None, None]
+    lito_matrix = ma.array(clf.predict(xq.reshape(-1, 3)).reshape(n_lays, n_rows, n_cols))
+    prob_matrix = ma.array(
+        entropy(clf.predict_proba(xq.reshape(-1, 3)), base=2, axis=1).reshape(
+            n_lays, n_rows, n_cols
+        )
+    )
 
-    # Open rasters once outside the loop
-    Seabed_Raster = rasterio.open(SEABED_RASTER_PATH)
-    shenzhen_Raster = rasterio.open(SHENZHEN_RASTER_PATH)
+    # Seabed / Shenzhen masking using context managers to avoid leaking handles
+    in_sz = np.zeros((n_rows, n_cols), dtype=bool)
+    sb_val = np.full((n_rows, n_cols), np.nan)
+    sb_has = np.zeros((n_rows, n_cols), dtype=bool)
+    sb_nodata_2d = np.zeros((n_rows, n_cols), dtype=bool)
 
-    # Batched voxel predictions (one predict / predict_proba call for the
-    # whole grid; loop order lay -> row -> col is preserved by the reshape)
-    Xq = np.empty((nLays, nRows, nCols, 3))
-    Xq[..., 0] = (cellCols / dist)[None, None, :]
-    Xq[..., 1] = (cellRows / dist)[None, :, None]
-    Xq[..., 2] = cellLays[:, None, None]
-    litoMatrix[:, :, :] = clf.predict(Xq.reshape(-1, 3)).reshape(nLays, nRows, nCols)
-    ProbMatrix[:, :, :] = entropy(clf.predict_proba(Xq.reshape(-1, 3)), base=2, axis=1).reshape(nLays, nRows, nCols)
+    with (
+        rasterio.open(seabed_raster_path) as seabed_raster,
+        rasterio.open(shenzhen_raster_path) as shenzhen_raster,
+    ):
+        sz_band = shenzhen_raster.read(1)
+        sb_band = seabed_raster.read(1)
 
-    # Seabed / Shenzhen masking: read each raster band once, then evaluate the
-    # per-cell rules (same bboxes, same try/except semantics, and the same
-    # scalar -3.4e+38 comparisons — raster.nodata reads back as the
-    # float32-rounded -3.3999999521443642e+38, which classifies float32-nodata
-    # pixels differently) on the (row, col) grid only — they do not depend on
-    # the layer.
-    sz_band = shenzhen_Raster.read(1)
-    sb_band = Seabed_Raster.read(1)
+        for row in range(n_rows):
+            for col in range(n_cols):
+                cc, cr = cell_cols[col], cell_rows[row]
+                if (
+                    800576.1164593603 <= cc <= 870476.1164593603
+                    and 834121.0385106392 <= cr <= 858521.0385106392
+                ):
+                    try:
+                        x_sz, y_sz = shenzhen_raster.index(cc, cr)
+                        if sz_band[x_sz, y_sz] > -3.4e38:
+                            in_sz[row, col] = True
+                    except IndexError:
+                        pass
+                if 801975.0 <= cc <= 860025.0 and 800975.0 <= cr <= 847525.0:
+                    try:
+                        r_sb, c_sb = seabed_raster.index(cc, cr)
+                        sb_val[row, col] = sb_band[r_sb, c_sb]
+                        sb_has[row, col] = True
+                        if sb_band[r_sb, c_sb] <= -3.4e38:
+                            sb_nodata_2d[row, col] = True
+                    except IndexError:
+                        pass
 
-    # in_sz: inside the Shenzhen polygon (valid pixel) — such cells entered
-    # `land` in the old loop and were therefore exempt from the seabed rule.
-    # sb_val / sb_has: seabed elevation where the bbox holds and the raster
-    # lookup succeeded (NaN otherwise; NaN comparisons are False, matching the
-    # old skipped-if branches).
-    in_sz = np.zeros((nRows, nCols), dtype=bool)
-    sb_val = np.full((nRows, nCols), np.nan)
-    sb_has = np.zeros((nRows, nCols), dtype=bool)
-    sb_nodata_2d = np.zeros((nRows, nCols), dtype=bool)
-    for row in range(nRows):
-        for col in range(nCols):
-            cc, cr = cellCols[col], cellRows[row]
-            # Shenzhen mask
-            if 800576.1164593603 <= cc <= 870476.1164593603 and 834121.0385106392 <= cr <= 858521.0385106392:
-                try:
-                    x_sz, y_sz = shenzhen_Raster.index(cc, cr)
-                    sz_val = sz_band[x_sz, y_sz]
-                    if sz_val > -3.4e+38:
-                        in_sz[row, col] = True
-                except Exception:
-                    pass
-            # Seabed mask
-            if 801975.0 <= cc <= 860025.0 and 800975.0 <= cr <= 847525.0:
-                try:
-                    x, y = Seabed_Raster.index(cc, cr)
-                    sb_val[row, col] = sb_band[x, y]
-                    sb_has[row, col] = True
-                    if sb_band[x, y] <= -3.4e+38:
-                        sb_nodata_2d[row, col] = True
-                except Exception:
-                    pass
-
-    # Old per-voxel rule: nodata seabed pixels had their entropy masked at
-    # every layer (regardless of land membership), and the water rule
-    # (lithology 0 + masked entropy) applied only where the coordinate was
-    # NOT in land — land being exactly the Shenzhen-valid and seabed-nodata
-    # cells, already blocked at the first layer.
-    ProbMatrix[np.broadcast_to(sb_nodata_2d[None, :, :], ProbMatrix.shape)] = ma.masked
-    water = sb_has & ~sb_nodata_2d & ~in_sz & (cellLays[:, None, None] >= sb_val[None, :, :])
-    litoMatrix[water] = 0
-    ProbMatrix[water] = ma.masked
+    prob_matrix[np.broadcast_to(sb_nodata_2d[None, :, :], prob_matrix.shape)] = ma.masked
+    water = sb_has & ~sb_nodata_2d & ~in_sz & (cell_lays[:, None, None] >= sb_val[None, :, :])
+    lito_matrix[water] = 0
+    prob_matrix[water] = ma.masked
 
     # Confusion matrix (for reporting, not used further)
     predicted = clf.predict(coor_trans)
     _ = confusion_matrix(soil_class, predicted)
 
-    return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+    return cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix
 
 
-def createVoxel(cellCols, cellRows, cellLays, litoMatrix, ProbMatrix, dist):
-    nCols, nRows, nLays = cellCols.shape[0], cellRows.shape[0], cellLays.shape[0]
-    outDataSet = netCDF4.Dataset(f'kNN_airport_250x250x2_{dist} distance.nc', 'w', format='NETCDF4')
-    # Create dimensions
-    outDataSet.createDimension('z', nLays)
-    outDataSet.createDimension('y', nRows)
-    outDataSet.createDimension('x', nCols)
-    ncZ = outDataSet.createVariable('z', np.float32, ('z'))
-    ncY = outDataSet.createVariable('y', np.float32, ('y'))
-    ncX = outDataSet.createVariable('x', np.float32, ('x'))
-    ncLithology_m = outDataSet.createVariable('Lithology', 'i1', ('z', 'y', 'x'), fill_value=-9999)
-    info_entro_m = outDataSet.createVariable('Information Entropy', np.float32, ('z', 'y', 'x'), fill_value=-9999)
-    ncX[:] = cellCols
-    ncY[:] = cellRows
-    ncZ[:] = cellLays
-    ncLithology_m[:, :, :] = litoMatrix
-    info_entro_m[:, :, :] = ProbMatrix
-    ncLithology_m.long_name = 'Lithology'
-    info_entro_m.long_name = 'Entropy'
-    ncZ.positive = 'up'
-    ncY.standard_name = 'projection_y_coordinate'
-    ncY.units = 'm'
-    ncX.standard_name = 'projection_x_coordinate'
-    ncX.units = 'm'
-    outDataSet.esri_pe_string = (
-        'PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",'
-        'DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],'
-        'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
-        'PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],'
-        'PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]],'
-        'VERTCS["Hong_Kong_Principal_Datum",VDATUM["Hong_Kong_Principal_Datum"],PARAMETER["Vertical_Shift",0.0],'
-        'PARAMETER["Direction",1.0],UNIT["Meter",1.0]]'
-    )
-    outDataSet.close()
+def createVoxel(
+    cell_cols: np.ndarray,
+    cell_rows: np.ndarray,
+    cell_lays: np.ndarray,
+    lito_matrix: np.ndarray | ma.MaskedArray,
+    prob_matrix: np.ndarray | ma.MaskedArray,
+    dist: float,
+    output_path: str | None = None,
+) -> None:
+    n_cols, n_rows, n_lays = cell_cols.shape[0], cell_rows.shape[0], cell_lays.shape[0]
+    filename = output_path or f"kNN_airport_250x250x2_{dist} distance.nc"
+    with netCDF4.Dataset(filename, "w", format="NETCDF4") as out_ds:
+        out_ds.createDimension("z", n_lays)
+        out_ds.createDimension("y", n_rows)
+        out_ds.createDimension("x", n_cols)
+        nc_z = out_ds.createVariable("z", np.float32, ("z",))
+        nc_y = out_ds.createVariable("y", np.float32, ("y",))
+        nc_x = out_ds.createVariable("x", np.float32, ("x",))
+        nc_lithology = out_ds.createVariable("Lithology", "i1", ("z", "y", "x"), fill_value=-128)
+        info_entro = out_ds.createVariable(
+            "Information Entropy", np.float32, ("z", "y", "x"), fill_value=-9999
+        )
+        nc_x[:] = cell_cols
+        nc_y[:] = cell_rows
+        nc_z[:] = cell_lays
+        nc_lithology[:, :, :] = lito_matrix
+        info_entro[:, :, :] = prob_matrix
+        nc_lithology.long_name = "Lithology"
+        info_entro.long_name = "Entropy"
+        nc_z.positive = "up"
+        nc_y.standard_name = "projection_y_coordinate"
+        nc_y.units = "m"
+        nc_x.standard_name = "projection_x_coordinate"
+        nc_x.units = "m"
+        out_ds.esri_pe_string = ESRI_HK1980_PE_STRING
 
-def main():
+
+def main() -> None:
     df_hk = pd.read_csv(HK_MODEL_PATH)
-    a, b, c, d, e = voxel_model(df_hk, VOXEL_DIST)
-    createVoxel(a, b, c, d, e, VOXEL_DIST)
+    cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix = voxel_model(df_hk, VOXEL_DIST)
+    createVoxel(cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix, VOXEL_DIST)
 
 
 if __name__ == "__main__":

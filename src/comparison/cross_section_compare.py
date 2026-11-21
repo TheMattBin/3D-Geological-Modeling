@@ -1,51 +1,58 @@
-import pandas as pd
-import numpy as np
-import netCDF4 as nc
-import matplotlib.pyplot as plt
+"""Utilities for comparing and visualizing borehole and cross-section predictions."""
+
+from __future__ import annotations
+
+import os
+from collections import OrderedDict, defaultdict
+
 import matplotlib.colors
-from collections import defaultdict, OrderedDict
-from typing import List, Optional, Set, Tuple
+import matplotlib.pyplot as plt
+import netCDF4 as nc
+import numpy as np
+import pandas as pd
+
+DEFAULT_LITHOLOGY_MAP: dict[int, str] = {
+    0: "Water",
+    1: "Fill",
+    2: "Marine deposit",
+    3: "Alluvium",
+    4: "Grade V-IV rocks",
+}
+
 
 class SectionComparison:
-    """
-    Utilities for comparing and visualizing borehole or section plane predictions
-    from 3D geological models (netCDF) and ground truth data.
-    """
+    """Compare and visualize borehole or section plane predictions from 3D NetCDF models."""
 
     @staticmethod
     def extract_predicted_borehole(
         ds: nc.Dataset,
-        borehole_csv: str,
-        output_csv: str
+        borehole_csv: str | os.PathLike[str],
+        output_csv: str | os.PathLike[str] | None = None,
     ) -> pd.DataFrame:
-        """
-        Generate predicted borehole lithology and entropy from a 3D model and save to CSV.
-        """
-        depth = defaultdict(list)
-        code = defaultdict(list)
-        coor = defaultdict(list)
-        coor_df_east, coor_df_north = [], []
-        predict_list, predict_entropy = [], []
-        key_list, soil_list = [], []
-
+        """Generate predicted borehole lithology and entropy from a 3D model and save to CSV."""
         df = pd.read_csv(borehole_csv)
-        l = len(df['Location ID'])
-        for i in range(l):
-            depth[df['Location ID'][i]].append(df['Ground Level'][i] - df['Depth Top'][i])
-        for i in range(l):
-            depth[df['Location ID'][i]].append(df['Ground Level'][i] - df['Depth Base'][i])
-        for i in range(l):
-            code[df['Location ID'][i]].append(df['Legend Code'][i])
-        for i in range(l):
-            coor[df['Location ID'][i]] = ([df['Easting'][i], df['Northing'][i]])
+        coor: dict[str, tuple[float, float]] = {}
+        for loc_id, east, north in zip(
+            df["Location ID"], df["Easting"], df["Northing"], strict=True
+        ):
+            coor[loc_id] = (east, north)
 
-        def bh_vs_pre(var, east, north, key, soil):
-            lito_matrix = var['Lithology'][:]
-            entropy_matrix = var['Information Entropy'][:]
-            X = var['x'][:]
-            Y = var['y'][:]
-            idx_east = (np.abs(X - east)).argmin()
-            idx_north = (np.abs(Y - north)).argmin()
+        # Read NetCDF variables once instead of per borehole
+        lito_matrix = ds["Lithology"][:]
+        entropy_matrix = ds["Information Entropy"][:]
+        x_coords = ds["x"][:]
+        y_coords = ds["y"][:]
+        z_coords = ds["z"][:]
+
+        coor_df_east: list[list[float]] = []
+        coor_df_north: list[list[float]] = []
+        predict_list: list[np.ndarray] = []
+        predict_entropy: list[np.ndarray] = []
+        key_list: list[list[str]] = []
+
+        for key, (east, north) in coor.items():
+            idx_east = int(np.abs(x_coords - east).argmin())
+            idx_north = int(np.abs(y_coords - north).argmin())
             predict_bh = lito_matrix[:, idx_north, idx_east]
             predict_ent = entropy_matrix[:, idx_north, idx_east]
             if predict_bh.size != 0:
@@ -54,194 +61,192 @@ class SectionComparison:
                 coor_df_east.append([east] * len(predict_bh))
                 coor_df_north.append([north] * len(predict_bh))
                 key_list.append([key] * len(predict_bh))
-            soil_list.append(soil)
 
-        for key in depth.keys():
-            mxi = max(depth[key])
-            mini = min(depth[key])
-            bh_vs_pre(ds, coor[key][0], coor[key][1], key, code[key])
+        top_elev_single = list(z_coords + 0.5)
+        bot_elev_single = list(z_coords[1:] + 0.5) + [z_coords[-1] - 0.5]
+        n_bh = len(predict_list)
 
-        topelev, botelev = [], []
-        z = ds['z'][:]
-        for _ in range(len(predict_list)):
-            topelev.append(list(z[:] + 0.5))
-            tmp = list(z[1:] + 0.5)
-            bot = z[-1] - 0.5
-            botelev.append(tmp + [bot])
-
-        df2 = pd.DataFrame({
-            'Location ID': [j for i in key_list for j in i],
-            'Easting': [j for i in coor_df_east for j in i],
-            'Northing': [j for i in coor_df_north for j in i],
-            'TopElev': [j for i in topelev for j in i],
-            'BotElev': [j for i in botelev for j in i],
-            'Legend Code': [j for i in predict_list for j in i],
-            'Information Entropy': [j for i in predict_entropy for j in i]
-        })
-        df2['Lithology'] = df2['Legend Code'].map({
-            0: 'Water', 1: 'Fill', 2: 'Marine deposit', 3: 'Alluvium', 4: 'Grade V-IV rocks'
-        }).fillna('Grade III-I rocks')
-        df2['Ground Level'] = ''
-        df2['Final Depth'] = ''
-        df2.to_csv(output_csv, index=False)
+        df2 = pd.DataFrame(
+            {
+                "Location ID": [j for i in key_list for j in i],
+                "Easting": [j for i in coor_df_east for j in i],
+                "Northing": [j for i in coor_df_north for j in i],
+                "TopElev": top_elev_single * n_bh,
+                "BotElev": bot_elev_single * n_bh,
+                "Legend Code": [j for i in predict_list for j in i],
+                "Information Entropy": [j for i in predict_entropy for j in i],
+            }
+        )
+        df2["Lithology"] = df2["Legend Code"].map(DEFAULT_LITHOLOGY_MAP).fillna("Grade III-I rocks")
+        df2["Ground Level"] = ""
+        df2["Final Depth"] = ""
+        if output_csv is not None:
+            df2.to_csv(output_csv, index=False)
         return df2
 
     @staticmethod
     def extract_predicted_section(
         ds: nc.Dataset,
-        pt_csv: str,
-        output_csv: str
+        pt_csv: str | os.PathLike[str],
+        output_csv: str | os.PathLike[str] | None = None,
     ) -> pd.DataFrame:
-        """
-        Generate predicted lithology and entropy for a set of section points and save to CSV.
-        """
-        depth_knn, coor_df_east, coor_df_north = [], [], []
-        predict_list, predict_entropy = [], []
+        """Generate predicted lithology and entropy for a set of section points and save to CSV."""
         df = pd.read_csv(pt_csv)
-        east = list(df['Easting'].values)
-        north = list(df['Northing'].values)
 
-        def bh_vs_pre(var, east, north):
-            lito_matrix = var['Lithology'][:]
-            entropy_matrix = var['Information Entropy'][:]
-            X = var['x'][:]
-            Y = var['y'][:]
-            Z = var['z'][:]
-            idx_east = (np.abs(X - east)).argmin()
-            idx_north = (np.abs(Y - north)).argmin()
+        # Read NetCDF variables once instead of per section point
+        lito_matrix = ds["Lithology"][:]
+        entropy_matrix = ds["Information Entropy"][:]
+        x_coords = ds["x"][:]
+        y_coords = ds["y"][:]
+        z_coords = ds["z"][:]
+
+        coor_df_east: list[list[float]] = []
+        coor_df_north: list[list[float]] = []
+        predict_list: list[np.ndarray] = []
+        predict_entropy: list[np.ndarray] = []
+
+        for east, north in zip(df["Easting"], df["Northing"], strict=True):
+            idx_east = int(np.abs(x_coords - east).argmin())
+            idx_north = int(np.abs(y_coords - north).argmin())
             predict_bh = lito_matrix[:, idx_north, idx_east]
             predict_ent = entropy_matrix[:, idx_north, idx_east]
             if predict_bh.size != 0:
-                depth_knn.append(Z)
                 predict_list.append(predict_bh)
                 predict_entropy.append(predict_ent)
                 coor_df_east.append([east] * len(predict_bh))
                 coor_df_north.append([north] * len(predict_bh))
 
-        for e, n in zip(east, north):
-            bh_vs_pre(ds, e, n)
+        top_elev_single = list(z_coords + 0.5)
+        bot_elev_single = list(z_coords[1:] + 0.5) + [z_coords[-1] - 0.5]
+        n_pts = len(predict_list)
 
-        topelev, botelev = [], []
-        for i in depth_knn:
-            topelev.append(list(i[:] + 0.5))
-            tmp = list(i[1:] + 0.5)
-            bot = i[-1] - 0.5
-            botelev.append(tmp + [bot])
-
-        df2 = pd.DataFrame({
-            'Easting': [j for i in coor_df_east for j in i],
-            'Northing': [j for i in coor_df_north for j in i],
-            'TopElev': [j for i in topelev for j in i],
-            'BotElev': [j for i in botelev for j in i],
-            'Legend Code': [j for i in predict_list for j in i],
-            'Information Entropy': [j for i in predict_entropy for j in i]
-        })
-        df2['Lithology'] = df2['Legend Code'].map({
-            0: 'Water', 1: 'Fill', 2: 'Marine deposit', 3: 'Alluvium', 4: 'Grade V-IV rocks'
-        }).fillna('Grade III-I rocks')
-        df2['Ground Level'] = ''
-        df2['Final Depth'] = ''
-        df2.to_csv(output_csv, index=False)
+        df2 = pd.DataFrame(
+            {
+                "Easting": [j for i in coor_df_east for j in i],
+                "Northing": [j for i in coor_df_north for j in i],
+                "TopElev": top_elev_single * n_pts,
+                "BotElev": bot_elev_single * n_pts,
+                "Legend Code": [j for i in predict_list for j in i],
+                "Information Entropy": [j for i in predict_entropy for j in i],
+            }
+        )
+        df2["Lithology"] = df2["Legend Code"].map(DEFAULT_LITHOLOGY_MAP).fillna("Grade III-I rocks")
+        df2["Ground Level"] = ""
+        df2["Final Depth"] = ""
+        if output_csv is not None:
+            df2.to_csv(output_csv, index=False)
         return df2
 
     @staticmethod
     def extract_section_planes(
         df: pd.DataFrame,
-        skip_layers: int = 100
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Extract lithology and entropy planes for section comparison DataFrame.
-        """
-        code = defaultdict(list)
-        entropy = defaultdict(list)
-        l = len(df['Easting'])
-        for i in range(l):
-            code[(df['Easting'][i], df['Northing'][i])].append(df['Legend Code'][i])
-            entropy[(df['Easting'][i], df['Northing'][i])].append(float(df['Information Entropy'][i]))
+        skip_layers: int = 100,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Extract lithology and entropy 2D planes from a section comparison DataFrame."""
+        code: dict[tuple[float, float], list[float]] = defaultdict(list)
+        entropy_vals: dict[tuple[float, float], list[float]] = defaultdict(list)
+        for east, north, legend, ent in zip(
+            df["Easting"],
+            df["Northing"],
+            df["Legend Code"],
+            df["Information Entropy"],
+            strict=True,
+        ):
+            key = (east, north)
+            code[key].append(legend)
+            entropy_vals[key].append(float(ent))
         section_plane = [code[key][skip_layers:] for key in code]
-        entropy_plane = [entropy[key][skip_layers:] for key in entropy]
-        section_plane_trans = np.transpose(np.array(section_plane))
-        entropy_plane_trans = np.transpose(np.array(entropy_plane))
-        return section_plane_trans, entropy_plane_trans
+        entropy_plane = [entropy_vals[key][skip_layers:] for key in entropy_vals]
+        return np.transpose(np.asarray(section_plane)), np.transpose(np.asarray(entropy_plane))
 
     @staticmethod
     def plot_section_planes(
-        section_planes: List[np.ndarray],
-        entropy_planes: List[np.ndarray],
-        extent: List[float],
-        colors: Optional[List[str]] = None
-    ) -> None:
-        """
-        Plot lithology and entropy planes for multiple models.
-        """
+        section_planes: list[np.ndarray],
+        entropy_planes: list[np.ndarray],
+        extent: list[float],
+        colors: list[str] | None = None,
+        entropy_index: int | None = None,
+        show: bool = True,
+        save_path: str | os.PathLike[str] | None = None,
+    ) -> plt.Figure:
+        """Plot lithology and entropy planes for one or more models."""
         n_models = len(section_planes)
-        fig, ax = plt.subplots(nrows=n_models + 1, ncols=1, sharex=True, sharey=True)
+        fig, axes = plt.subplots(nrows=n_models + 1, ncols=1, sharex=True, sharey=True)
+        axes_arr = np.atleast_1d(axes)
         if colors is None:
-            colors = ['#002060', '#0070C0', '#66FFFF', '#FFFF00', '#FFC000', '#FF0000']
+            colors = ["#002060", "#0070C0", "#66FFFF", "#FFFF00", "#FFC000", "#FF0000"]
         cmap = matplotlib.colors.ListedColormap(colors)
         for i, section in enumerate(section_planes):
-            ax[i].imshow(section, aspect='auto', cmap=cmap, extent=extent)
-        ax[-1].imshow(entropy_planes[1], aspect='auto', cmap=cmap, extent=extent)
-        plt.xlabel('Distance (m)')
-        plt.ylabel('Elevation (m)')
-        plt.tight_layout()
-        plt.show()
+            axes_arr[i].imshow(section, aspect="auto", cmap=cmap, extent=extent)
+        idx = (1 if len(entropy_planes) > 1 else 0) if entropy_index is None else entropy_index
+        axes_arr[-1].imshow(entropy_planes[idx], aspect="auto", cmap=cmap, extent=extent)
+        axes_arr[-1].set_xlabel("Distance (m)")
+        fig.supylabel("Elevation (m)")
+        fig.tight_layout()
+        if save_path is not None:
+            fig.savefig(save_path)
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+        return fig
 
     @staticmethod
     def plot_entropy_plane_for_boreholes(
         df: pd.DataFrame,
-        section_plane_ori: Set[str],
-        pt_check_csv: Optional[str] = None,
-        show_plot: bool = True
-    ) -> None:
-        """
-        Visualize entropy plane for a section comparison DataFrame (borehole mode).
-        """
-        reflist2 = list(section_plane_ori)
-        code = defaultdict(list)
-        entropy = defaultdict(list)
-        east_x = defaultdict(list)
-        north_y = defaultdict(list)
-        l = len(df['Location ID'])
-        for i in range(l):
-            if df['Location ID'][i] in reflist2:
-                code[df['Location ID'][i]].append(df['Legend Code'][i])
-                entropy[df['Location ID'][i]].append(float(df['Information Entropy'][i]))
-                east_x[df['Location ID'][i]].append(df['Easting'][i])
-                north_y[df['Location ID'][i]].append(df['Northing'][i])
-        df_pt = pd.DataFrame({'Easting': [j for i in east_x.values() for j in i], 'Northing': [j for i in north_y.values() for j in i]})
-        if pt_check_csv:
+        section_plane_ori: set[str] | list[str],
+        pt_check_csv: str | os.PathLike[str] | None = None,
+        show_plot: bool = True,
+        skip_layers: int = 20,
+        save_path: str | os.PathLike[str] | None = None,
+    ) -> plt.Figure:
+        """Visualize entropy plane for a section comparison DataFrame (borehole mode)."""
+        reflist = list(section_plane_ori)
+        ref_set = set(reflist)
+        entropy_vals: dict[str, list[float]] = defaultdict(list)
+        east_x: dict[str, list[float]] = defaultdict(list)
+        north_y: dict[str, list[float]] = defaultdict(list)
+        for loc_id, ent, east, north in zip(
+            df["Location ID"],
+            df["Information Entropy"],
+            df["Easting"],
+            df["Northing"],
+            strict=True,
+        ):
+            if loc_id in ref_set:
+                entropy_vals[loc_id].append(float(ent))
+                east_x[loc_id].append(east)
+                north_y[loc_id].append(north)
+
+        if pt_check_csv is not None:
+            df_pt = pd.DataFrame(
+                {
+                    "Easting": [j for i in east_x.values() for j in i],
+                    "Northing": [j for i in north_y.values() for j in i],
+                }
+            )
             df_pt.to_csv(pt_check_csv, index=False)
-        code2 = OrderedDict(sorted(code.items(), key=lambda pair: reflist2.index(pair[0])))
-        entropy2 = OrderedDict(sorted(entropy.items(), key=lambda pair: reflist2.index(pair[0])))
-        section_plane = [code2[key][20:] for key in code2 if key in section_plane_ori]
-        entropy_plane = [entropy2[key][20:] for key in entropy2 if key in section_plane_ori]
-        entropy_plane_trans = np.transpose(np.array(entropy_plane))
-        en_color = plt.imshow(entropy_plane_trans, aspect='auto', cmap=plt.get_cmap('jet'))
-        plt.colorbar(en_color, orientation='horizontal')
-        plt.colorbar(en_color)
+
+        entropy_ordered = OrderedDict(
+            sorted(entropy_vals.items(), key=lambda pair: reflist.index(pair[0]))
+        )
+        entropy_plane = [
+            vals[skip_layers:] if len(vals) > skip_layers else vals
+            for vals in entropy_ordered.values()
+        ]
+        entropy_plane_trans = np.transpose(np.asarray(entropy_plane))
+
+        fig, ax = plt.subplots()
+        en_color = ax.imshow(entropy_plane_trans, aspect="auto", cmap=plt.get_cmap("jet"))
+        fig.colorbar(en_color, ax=ax, orientation="horizontal")
+        if save_path is not None:
+            fig.savefig(save_path)
         if show_plot:
             plt.show()
-        plt.close()
+        else:
+            plt.close(fig)
+        return fig
 
-# Example usage:
+
 if __name__ == "__main__":
-    # For borehole prediction extraction:
-    # ds = nc.Dataset('your_model.nc')
-    # SectionComparison.extract_predicted_borehole(ds, 'borehole.csv', 'predicted_bh.csv')
-
-    # For section prediction extraction:
-    # ds = nc.Dataset('your_model.nc')
-    # SectionComparison.extract_predicted_section(ds, 'section_points.csv', 'predicted_section.csv')
-
-    # For section plane comparison:
-    # knn_files = ['kNN_pc_nohide_10x10x02_100 distance_test.csv', ...]
-    # section_planes, entropy_planes = [], []
-    # for file in knn_files:
-    #     df = pd.read_csv(file)
-    #     section_plane, entropy_plane = SectionComparison.extract_section_planes(df)
-    #     section_planes.append(section_plane)
-    #     entropy_planes.append(entropy_plane)
-    # extent = [0, 1750, -42, -4]
-    # SectionComparison.plot_section_planes(section_planes, entropy_planes, extent)
     pass

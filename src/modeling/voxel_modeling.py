@@ -1,381 +1,526 @@
-"""
-====================================================================
-3D Geological/Geotechnical Model using Machine Learning
-It will plot the decision boundaries for each soil/lithology class.
-Export as NetCDF file for further analysis.
-====================================================================
+"""3D Geological/Geotechnical Voxel Modeling using Machine Learning.
 
+Fits spatial classifiers to borehole lithology point clouds, predicts lithology
+classes and Shannon information entropy over a 3D voxel grid, optionally masks
+cells above seabed elevation, and exports results to NetCDF4.
 """
 
+from __future__ import annotations
 
-import pandas as pd
+import os
+from typing import Any
+
+import netCDF4
 import numpy as np
 import numpy.ma as ma
+import pandas as pd
 import rasterio
-import netCDF4
-
 from scipy.stats import entropy
 from sklearn import neighbors, svm
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, StackingClassifier
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import (
+    GradientBoostingClassifier,
+    RandomForestClassifier,
+    StackingClassifier,
+)
 from sklearn.neural_network import MLPClassifier
+
+ESRI_HK1980_PE_STRING = (
+    'PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",'
+    'DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],'
+    'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+    'PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],'
+    'PARAMETER["Central_Meridian",114.1785555555556],'
+    'PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]],'
+    'VERTCS["Hong_Kong_Principal_Datum",VDATUM["Hong_Kong_Principal_Datum"],'
+    'PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]'
+)
 
 
 class BaseVoxelModel:
-    def __init__(self, dist=100, seabed_raster_path=None):
+    """Base class for 3D geological voxel modeling."""
+
+    def __init__(
+        self,
+        dist: float = 100,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 100.0,
+        grid_spacing_z: float = 1.0,
+        mask_land_entropy: bool = False,
+    ):
         self.dist = dist
+        self.grid_spacing_xy = grid_spacing_xy
+        self.grid_spacing_z = grid_spacing_z
+        self.mask_land_entropy = mask_land_entropy
         self.seabed_raster = rasterio.open(seabed_raster_path) if seabed_raster_path else None
 
-    def point_cloud_trans(self, df):
-        litoPoints = []
-        for _, values in df.iterrows():
-            wellX, wellY = values.Easting, values.Northing
-            wellXY = [wellX, wellY]
-            litoPoints.append(wellXY + [values['Ground Level'] - values['Depth Top'], values['Legend Code']])
-            litoPoints.append(wellXY + [values['Ground Level'] - values['Depth Base'], values['Legend Code']])
-            litoLength = (values['Ground Level'] - values['Depth Top']) - (values['Ground Level'] - values['Depth Base'])
-            if litoLength < 1:
-                midPoint = wellXY + [
-                    (values['Ground Level'] - values['Depth Top']) - litoLength / 2,
-                    values['Legend Code']]
-                litoPoints.append(midPoint)
+    def close(self) -> None:
+        """Close any open raster dataset handle."""
+        if self.seabed_raster is not None:
+            self.seabed_raster.close()
+            self.seabed_raster = None
+
+    def __enter__(self) -> BaseVoxelModel:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def point_cloud_trans(self, df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Discretize borehole intervals into a 3D lithology point cloud."""
+        lito_points: list[list[float]] = []
+        for easting, northing, gl, depth_top, depth_base, legend_code in zip(
+            df["Easting"],
+            df["Northing"],
+            df["Ground Level"],
+            df["Depth Top"],
+            df["Depth Base"],
+            df["Legend Code"],
+            strict=True,
+        ):
+            top = gl - depth_top
+            base = gl - depth_base
+            lito_points.append([easting, northing, top, legend_code])
+            lito_points.append([easting, northing, base, legend_code])
+            lito_length = top - base
+            if lito_length < 1:
+                mid_z = top - lito_length / 2
+                lito_points.append([easting, northing, mid_z, legend_code])
                 continue
-            npoints = int(litoLength)
+            npoints = int(lito_length)
             for point in range(1, npoints + 1):
-                disPoint = wellXY + [
-                    (values['Ground Level'] - values['Depth Top']) - litoLength * point / (npoints + 1),
-                    values['Legend Code']]
-                litoPoints.append(disPoint)
-        litoNp = np.array(litoPoints)
-        coor_trans = np.hstack((litoNp[:, :2] / self.dist, litoNp[:, 2].reshape(-1, 1)))
-        soil_class = litoNp[:, 3]
-        return litoNp, coor_trans, soil_class
+                z = top - lito_length * point / (npoints + 1)
+                lito_points.append([easting, northing, z, legend_code])
 
-    def _grid_queries(self, cellCols, cellRows, cellLays):
-        """Transformed query coordinates for every voxel, in the original loop
-        order lay -> row -> col, so a flat result reshapes directly to
-        (nLays, nRows, nCols)."""
-        nLays = cellLays.shape[0]
-        nRows = cellRows.shape[0]
-        nCols = cellCols.shape[0]
-        Xq = np.empty((nLays, nRows, nCols, 3))
-        Xq[..., 0] = (cellCols / self.dist)[None, None, :]
-        Xq[..., 1] = (cellRows / self.dist)[None, :, None]
-        Xq[..., 2] = cellLays[:, None, None]
-        return Xq.reshape(-1, 3)
+        lito_np = np.asarray(lito_points, dtype=float)
+        coor_trans = np.hstack((lito_np[:, :2] / self.dist, lito_np[:, 2:3]))
+        soil_class = lito_np[:, 3]
+        return lito_np, coor_trans, soil_class
 
-    def _predict_grid(self, clf, cellCols, cellRows, cellLays):
-        """Batched replacement for the former per-voxel
-        ``clf.predict([cellTrans])`` / ``clf.predict_proba([cellTrans])`` /
-        ``entropy(prob_pre.flatten(), base=2)`` loops. One call each for
-        predict, predict_proba and the row-wise entropy."""
-        shape = (cellLays.shape[0], cellRows.shape[0], cellCols.shape[0])
-        Xq = self._grid_queries(cellCols, cellRows, cellLays)
-        lito = clf.predict(Xq).reshape(shape)
-        ent = entropy(clf.predict_proba(Xq), base=2, axis=1).reshape(shape)
+    def _build_grid(self, coor: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Build 3D voxel cell centers spanning the bounding box of ``coor``."""
+        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
+        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
+        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
+
+        vertex_cols = np.arange(x_min, x_max, self.grid_spacing_xy)
+        vertex_rows = np.arange(y_min, y_max, self.grid_spacing_xy)
+        vertex_lays = np.arange(z_max, z_min, -self.grid_spacing_z)
+
+        cell_cols = (vertex_cols[1:] + vertex_cols[:-1]) / 2
+        cell_rows = (vertex_rows[1:] + vertex_rows[:-1]) / 2
+        cell_lays = (vertex_lays[1:] + vertex_lays[:-1]) / 2
+
+        if cell_cols.size == 0 or cell_rows.size == 0 or cell_lays.size == 0:
+            raise ValueError(
+                "Voxel grid has zero cells along at least one axis "
+                f"(shape=({cell_lays.size}, {cell_rows.size}, {cell_cols.size})). "
+                "Decrease grid_spacing_xy / grid_spacing_z to fit the data extent."
+            )
+        return cell_cols, cell_rows, cell_lays
+
+    def _grid_queries(
+        self, cell_cols: np.ndarray, cell_rows: np.ndarray, cell_lays: np.ndarray
+    ) -> np.ndarray:
+        """Transformed query coordinates for every voxel in (lay, row, col) order."""
+        n_lays = cell_lays.shape[0]
+        n_rows = cell_rows.shape[0]
+        n_cols = cell_cols.shape[0]
+        xq = np.empty((n_lays, n_rows, n_cols, 3))
+        xq[..., 0] = (cell_cols / self.dist)[None, None, :]
+        xq[..., 1] = (cell_rows / self.dist)[None, :, None]
+        xq[..., 2] = cell_lays[:, None, None]
+        return xq.reshape(-1, 3)
+
+    def _predict_grid(
+        self, clf: Any, cell_cols: np.ndarray, cell_rows: np.ndarray, cell_lays: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run batched predictions and base-2 Shannon entropy over the voxel grid."""
+        shape = (cell_lays.shape[0], cell_rows.shape[0], cell_cols.shape[0])
+        xq = self._grid_queries(cell_cols, cell_rows, cell_lays)
+        lito = clf.predict(xq).reshape(shape)
+        ent = entropy(clf.predict_proba(xq), base=2, axis=1).reshape(shape)
         return lito, ent
 
-    def _seabed_masks(self, cellCols, cellRows):
-        """Seabed elevation and nodata-land mask per (row, col). The raster
-        band is read once instead of per voxel; ``index()`` is queried per
-        cell exactly as before, with the same ``band[row, col]`` indexing and
-        the same scalar ``<= -3.4e+38`` nodata test (kept as a per-cell
-        scalar comparison — raster.nodata reads back as the float32-rounded
-        -3.3999999521443642e+38, which classifies float32-nodata pixels
-        differently, and numpy < 2 evaluates scalar and array comparisons
-        against the -3.4e+38 literal differently)."""
+    def _seabed_masks(
+        self, cell_cols: np.ndarray, cell_rows: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Seabed elevation and nodata-land mask per (row, col)."""
+        assert self.seabed_raster is not None
         seabed = self.seabed_raster.read(1)
-        nRows = cellRows.shape[0]
-        nCols = cellCols.shape[0]
-        val = np.empty((nRows, nCols), dtype=seabed.dtype)
-        land = np.zeros((nRows, nCols), dtype=bool)
-        for row in range(nRows):
-            for col in range(nCols):
-                r, c = self.seabed_raster.index(cellCols[col], cellRows[row])
+        n_rows = cell_rows.shape[0]
+        n_cols = cell_cols.shape[0]
+        val = np.empty((n_rows, n_cols), dtype=seabed.dtype)
+        land = np.zeros((n_rows, n_cols), dtype=bool)
+        for row in range(n_rows):
+            for col in range(n_cols):
+                r, c = self.seabed_raster.index(cell_cols[col], cell_rows[row])
                 v = seabed[r, c]
                 val[row, col] = v
-                land[row, col] = v <= -3.4e+38
+                land[row, col] = v <= -3.4e38
         return val, land
 
-    def create_voxel(self, cellCols, cellRows, cellLays, litoMatrix, ProbMatrix, filename):
-        nCols = cellCols.shape[0]
-        nRows = cellRows.shape[0]
-        nLays = cellLays.shape[0]
-        outDataSet = netCDF4.Dataset(filename, 'w', format='NETCDF4')
-        outDataSet.createDimension('z', nLays)
-        outDataSet.createDimension('y', nRows)
-        outDataSet.createDimension('x', nCols)
-        ncZ = outDataSet.createVariable('z', np.float32, ('z'))
-        ncY = outDataSet.createVariable('y', np.float32, ('y'))
-        ncX = outDataSet.createVariable('x', np.float32, ('x'))
-        ncLithology_m = outDataSet.createVariable('Lithology', int, ('z', 'y', 'x'), fill_value=-9999)
-        info_entro_m = outDataSet.createVariable('Information Entropy', np.float32, ('z', 'y', 'x'), fill_value=-9999)
-        ncX[:] = cellCols
-        ncY[:] = cellRows
-        ncZ[:] = cellLays
-        ncLithology_m[:, :, :] = litoMatrix
-        info_entro_m[:, :, :] = ProbMatrix
-        ncLithology_m.long_name = 'Lithology'
-        info_entro_m.long_name = 'Entropy'
-        ncZ.positive = 'up'
-        ncY.standard_name = 'projection_y_coordinate'
-        ncY.units = 'm'
-        ncX.standard_name = 'projection_x_coordinate'
-        ncX.units = 'm'
-        outDataSet.esri_pe_string = (
-            'PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",'
-            'DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],'
-            'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
-            'PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],'
-            'PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]],'
-            'VERTCS["Hong_Kong_Principal_Datum",VDATUM["Hong_Kong_Principal_Datum"],PARAMETER["Vertical_Shift",0.0],'
-            'PARAMETER["Direction",1.0],UNIT["Meter",1.0]]'
-        )
-        outDataSet.close()
+    def _apply_seabed_mask(
+        self,
+        cell_cols: np.ndarray,
+        cell_rows: np.ndarray,
+        cell_lays: np.ndarray,
+        lito_matrix: ma.MaskedArray,
+        prob_matrix: ma.MaskedArray,
+    ) -> None:
+        """Apply seabed water/land masking in place when a seabed raster is configured."""
+        if self.seabed_raster is None:
+            return
+        val, land = self._seabed_masks(cell_cols, cell_rows)
+        if self.mask_land_entropy:
+            prob_matrix[np.broadcast_to(land[None, :, :], prob_matrix.shape)] = ma.masked
+        water = (~land)[None, :, :] & (cell_lays[:, None, None] >= val[None, :, :])
+        lito_matrix[water] = 0
+        prob_matrix[water] = ma.masked
 
-    def fit_predict(self, coor, coor_trans, soil_class):
+    def _fit_predict_with_clf(
+        self,
+        clf: Any,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
+        """Fit ``clf`` and predict lithology and entropy across the voxel grid."""
+        clf.fit(coor_trans, soil_class)
+        cell_cols, cell_rows, cell_lays = self._build_grid(coor)
+        lito, ent = self._predict_grid(clf, cell_cols, cell_rows, cell_lays)
+        lito_matrix = ma.array(lito, copy=True)
+        prob_matrix = ma.array(ent, copy=True)
+        self._apply_seabed_mask(cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix)
+        return cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix
+
+    def create_voxel(
+        self,
+        cell_cols: np.ndarray,
+        cell_rows: np.ndarray,
+        cell_lays: np.ndarray,
+        lito_matrix: np.ndarray | ma.MaskedArray,
+        prob_matrix: np.ndarray | ma.MaskedArray,
+        filename: str | os.PathLike[str],
+    ) -> None:
+        """Export 3D lithology and entropy grids to a NetCDF4 file."""
+        n_cols = cell_cols.shape[0]
+        n_rows = cell_rows.shape[0]
+        n_lays = cell_lays.shape[0]
+        with netCDF4.Dataset(filename, "w", format="NETCDF4") as out_ds:
+            out_ds.createDimension("z", n_lays)
+            out_ds.createDimension("y", n_rows)
+            out_ds.createDimension("x", n_cols)
+            nc_z = out_ds.createVariable("z", np.float32, ("z",))
+            nc_y = out_ds.createVariable("y", np.float32, ("y",))
+            nc_x = out_ds.createVariable("x", np.float32, ("x",))
+            nc_lithology = out_ds.createVariable(
+                "Lithology", "i4", ("z", "y", "x"), fill_value=-9999
+            )
+            nc_entropy = out_ds.createVariable(
+                "Information Entropy", np.float32, ("z", "y", "x"), fill_value=-9999
+            )
+            nc_x[:] = cell_cols
+            nc_y[:] = cell_rows
+            nc_z[:] = cell_lays
+            nc_lithology[:, :, :] = lito_matrix
+            nc_entropy[:, :, :] = prob_matrix
+            nc_lithology.long_name = "Lithology"
+            nc_entropy.long_name = "Entropy"
+            nc_z.positive = "up"
+            nc_y.standard_name = "projection_y_coordinate"
+            nc_y.units = "m"
+            nc_x.standard_name = "projection_x_coordinate"
+            nc_x.units = "m"
+            out_ds.esri_pe_string = ESRI_HK1980_PE_STRING
+
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
         raise NotImplementedError
 
-    def run(self, df, filename, **kwargs):
-        litoNp, coor_trans, soil_class = self.point_cloud_trans(df)
-        a, b, c, d, e = self.fit_predict(litoNp, coor_trans, soil_class, **kwargs)
-        self.create_voxel(a, b, c, d, e, filename)
+    def run(self, df: pd.DataFrame, filename: str | os.PathLike[str], **kwargs: Any) -> None:
+        """Run end-to-end point-cloud conversion, modeling, and NetCDF export."""
+        lito_np, coor_trans, soil_class = self.point_cloud_trans(df)
+        cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix = self.fit_predict(
+            lito_np, coor_trans, soil_class, **kwargs
+        )
+        self.create_voxel(cell_cols, cell_rows, cell_lays, lito_matrix, prob_matrix, filename)
 
 
 class KNNVoxelModel(BaseVoxelModel):
-    def __init__(self, dist=100, n_neighbors=15, seabed_raster_path=None):
-        super().__init__(dist, seabed_raster_path)
+    def __init__(
+        self,
+        dist: float = 100,
+        n_neighbors: int = 15,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 100.0,
+        grid_spacing_z: float = 1.0,
+    ):
+        super().__init__(
+            dist=dist,
+            seabed_raster_path=seabed_raster_path,
+            grid_spacing_xy=grid_spacing_xy,
+            grid_spacing_z=grid_spacing_z,
+        )
         self.n_neighbors = n_neighbors
 
-    def fit_predict(self, coor, coor_trans, soil_class, **kwargs):
-        clf = neighbors.KNeighborsClassifier(self.n_neighbors, weights='distance')
-        clf.fit(coor_trans, soil_class)
-        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
-        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
-        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
-        vertexCols = np.arange(x_min, x_max, 100)
-        vertexRows = np.arange(y_min, y_max, 100)
-        vertexLays = np.arange(z_max, z_min, -1)
-        cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-        cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-        cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-        nCols, nRows, nLays = cellCols.shape[0], cellRows.shape[0], cellLays.shape[0]
-        litoMatrix = ma.zeros([nLays, nRows, nCols])
-        ProbMatrix = ma.zeros([nLays, nRows, nCols])
-        lito, ent = self._predict_grid(clf, cellCols, cellRows, cellLays)
-        litoMatrix[:, :, :] = lito
-        ProbMatrix[:, :, :] = ent
-        if self.seabed_raster:
-            val, land = self._seabed_masks(cellCols, cellRows)
-            # Old per-voxel rule: mask iff cellLays[lay] >= val and
-            # [cellCols[col], cellRows[row]] not in land, where land collected
-            # exactly the coordinates whose pixel is nodata (appended before
-            # the membership test in the same iteration, so a nodata cell is
-            # always blocked). Equivalent to: valid pixel and at/above seabed.
-            water = (~land)[None, :, :] & (cellLays[:, None, None] >= val[None, :, :])
-            litoMatrix[water] = 0
-            ProbMatrix[water] = ma.masked
-        return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
+        clf = neighbors.KNeighborsClassifier(self.n_neighbors, weights="distance")
+        return self._fit_predict_with_clf(clf, coor, coor_trans, soil_class)
 
 
 class RFVoxelModel(BaseVoxelModel):
-    def __init__(self, dist=100, n_estimators=45, seabed_raster_path=None):
-        super().__init__(dist, seabed_raster_path)
+    def __init__(
+        self,
+        dist: float = 100,
+        n_estimators: int = 45,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 10.0,
+        grid_spacing_z: float = 0.2,
+        random_state: int | None = None,
+    ):
+        super().__init__(
+            dist=dist,
+            seabed_raster_path=seabed_raster_path,
+            grid_spacing_xy=grid_spacing_xy,
+            grid_spacing_z=grid_spacing_z,
+        )
         self.n_estimators = n_estimators
+        self.random_state = random_state
 
-    def fit_predict(self, coor, coor_trans, soil_class, **kwargs):
-        clf = RandomForestClassifier(self.n_estimators)
-        clf.fit(coor_trans, soil_class)
-        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
-        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
-        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
-        vertexCols = np.arange(x_min, x_max, 10)
-        vertexRows = np.arange(y_min, y_max, 10)
-        vertexLays = np.arange(z_max, z_min, -0.2)
-        cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-        cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-        cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-        nCols = cellCols.shape[0]
-        nRows = cellRows.shape[0]
-        nLays = cellLays.shape[0]
-        litoMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-        ProbMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-        lito, ent = self._predict_grid(clf, cellCols, cellRows, cellLays)
-        litoMatrix[:, :, :] = lito
-        ProbMatrix[:, :, :] = ent
-        if self.seabed_raster:
-            val, land = self._seabed_masks(cellCols, cellRows)
-            # Same equivalence as KNNVoxelModel: land == nodata pixels, which
-            # always fail the old "not in land" test; water == valid pixels at
-            # or above the seabed elevation.
-            water = (~land)[None, :, :] & (cellLays[:, None, None] >= val[None, :, :])
-            litoMatrix[water] = 0
-            ProbMatrix[water] = ma.masked
-        return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
+        clf = RandomForestClassifier(n_estimators=self.n_estimators, random_state=self.random_state)
+        return self._fit_predict_with_clf(clf, coor, coor_trans, soil_class)
 
 
 class SVMVoxelModel(BaseVoxelModel):
-    def __init__(self, dist=100, gamma=0.5, seabed_raster_path=None):
-        super().__init__(dist, seabed_raster_path)
+    def __init__(
+        self,
+        dist: float = 100,
+        gamma: float = 0.5,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 10.0,
+        grid_spacing_z: float = 0.2,
+        random_state: int | None = None,
+    ):
+        super().__init__(
+            dist=dist,
+            seabed_raster_path=seabed_raster_path,
+            grid_spacing_xy=grid_spacing_xy,
+            grid_spacing_z=grid_spacing_z,
+        )
         self.gamma = gamma
+        self.random_state = random_state
 
-    def fit_predict(self, coor, coor_trans, soil_class, **kwargs):
-        clf = svm.SVC(kernel='rbf', probability=True, gamma=self.gamma)
-        clf.fit(coor_trans, soil_class)
-        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
-        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
-        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
-        vertexCols = np.arange(x_min, x_max, 10)
-        vertexRows = np.arange(y_min, y_max, 10)
-        vertexLays = np.arange(z_max, z_min, -0.2)
-        cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-        cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-        cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-        nCols = cellCols.shape[0]
-        nRows = cellRows.shape[0]
-        nLays = cellLays.shape[0]
-        litoMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-        ProbMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-        lito, ent = self._predict_grid(clf, cellCols, cellRows, cellLays)
-        litoMatrix[:, :, :] = lito
-        ProbMatrix[:, :, :] = ent
-        if self.seabed_raster:
-            val, land = self._seabed_masks(cellCols, cellRows)
-            # Same equivalence as KNNVoxelModel: land == nodata pixels, which
-            # always fail the old "not in land" test; water == valid pixels at
-            # or above the seabed elevation.
-            water = (~land)[None, :, :] & (cellLays[:, None, None] >= val[None, :, :])
-            litoMatrix[water] = 0
-            ProbMatrix[water] = ma.masked
-        return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
+        base_svc = svm.SVC(kernel="rbf", gamma=self.gamma, random_state=self.random_state)
+        clf = CalibratedClassifierCV(base_svc, ensemble=False)
+        return self._fit_predict_with_clf(clf, coor, coor_trans, soil_class)
 
 
 class GBCVoxelModel(BaseVoxelModel):
-    def __init__(self, dist=100, n_estimators=400, seabed_raster_path=None):
-        super().__init__(dist, seabed_raster_path)
+    def __init__(
+        self,
+        dist: float = 100,
+        n_estimators: int = 400,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 50.0,
+        grid_spacing_z: float = 1.0,
+        random_state: int | None = None,
+    ):
+        super().__init__(
+            dist=dist,
+            seabed_raster_path=seabed_raster_path,
+            grid_spacing_xy=grid_spacing_xy,
+            grid_spacing_z=grid_spacing_z,
+            mask_land_entropy=True,
+        )
         self.n_estimators = n_estimators
+        self.random_state = random_state
 
-    def fit_predict(self, coor, coor_trans, soil_class, **kwargs):
-        clf = GradientBoostingClassifier(n_estimators=self.n_estimators)
-        clf.fit(coor_trans, soil_class)
-        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
-        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
-        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
-        vertexCols = np.arange(x_min, x_max, 50)
-        vertexRows = np.arange(y_min, y_max, 50)
-        vertexLays = np.arange(z_max, z_min, -1)
-        cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-        cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-        cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-        nCols = cellCols.shape[0]
-        nRows = cellRows.shape[0]
-        nLays = cellLays.shape[0]
-        litoMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-        ProbMatrix = ma.array(np.zeros([nLays, nRows, nCols]))
-        lito, ent = self._predict_grid(clf, cellCols, cellRows, cellLays)
-        litoMatrix[:, :, :] = lito
-        ProbMatrix[:, :, :] = ent
-        if self.seabed_raster:
-            val, land = self._seabed_masks(cellCols, cellRows)
-            # GBC additionally masked the entropy of every nodata (land)
-            # pixel, at every layer, before the same water rule as KNN/RF/SVM.
-            ProbMatrix[np.broadcast_to(land[None, :, :], ProbMatrix.shape)] = ma.masked
-            water = (~land)[None, :, :] & (cellLays[:, None, None] >= val[None, :, :])
-            litoMatrix[water] = 0
-            ProbMatrix[water] = ma.masked
-        return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
+        clf = GradientBoostingClassifier(
+            n_estimators=self.n_estimators, random_state=self.random_state
+        )
+        return self._fit_predict_with_clf(clf, coor, coor_trans, soil_class)
 
 
 class NNVoxelModel(BaseVoxelModel):
-    def __init__(self, dist=100, alpha=0.01):
-        super().__init__(dist)
+    def __init__(
+        self,
+        dist: float = 100,
+        alpha: float = 0.01,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 1000.0,
+        grid_spacing_z: float = 1.0,
+        random_state: int | None = None,
+    ):
+        super().__init__(
+            dist=dist,
+            seabed_raster_path=seabed_raster_path,
+            grid_spacing_xy=grid_spacing_xy,
+            grid_spacing_z=grid_spacing_z,
+        )
         self.alpha = alpha
+        self.random_state = random_state
 
-    def fit_predict(self, coor, coor_trans, soil_class, **kwargs):
-        clf = MLPClassifier(activation='logistic', solver='adam', hidden_layer_sizes=(25, 25, 25), max_iter=10000, alpha=self.alpha)
-        clf.fit(coor_trans, soil_class)
-        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
-        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
-        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
-        vertexCols = np.arange(x_min, x_max, 1000)
-        vertexRows = np.arange(y_min, y_max, 1000)
-        vertexLays = np.arange(z_max, z_min, -1)
-        cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-        cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-        cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-        nCols = cellCols.shape[0]
-        nRows = cellRows.shape[0]
-        nLays = cellLays.shape[0]
-        litoMatrix = np.zeros([nLays, nRows, nCols])
-        ProbMatrix = np.zeros([nLays, nRows, nCols])
-        lito, ent = self._predict_grid(clf, cellCols, cellRows, cellLays)
-        litoMatrix[:, :, :] = lito
-        ProbMatrix[:, :, :] = ent
-        return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
+        clf = MLPClassifier(
+            activation="logistic",
+            solver="adam",
+            hidden_layer_sizes=(25, 25, 25),
+            max_iter=10000,
+            alpha=self.alpha,
+            random_state=self.random_state,
+        )
+        return self._fit_predict_with_clf(clf, coor, coor_trans, soil_class)
 
 
 class StackedVoxelModel(BaseVoxelModel):
-    def __init__(self, dist=100):
-        super().__init__(dist)
+    def __init__(
+        self,
+        dist: float = 100,
+        seabed_raster_path: str | os.PathLike[str] | None = None,
+        grid_spacing_xy: float = 1000.0,
+        grid_spacing_z: float = 1.0,
+        random_state: int | None = None,
+    ):
+        super().__init__(
+            dist=dist,
+            seabed_raster_path=seabed_raster_path,
+            grid_spacing_xy=grid_spacing_xy,
+            grid_spacing_z=grid_spacing_z,
+        )
+        self.random_state = random_state
 
-    def fit_predict(self, coor, coor_trans, soil_class, **kwargs):
+    def fit_predict(
+        self,
+        coor: np.ndarray,
+        coor_trans: np.ndarray,
+        soil_class: np.ndarray,
+        **kwargs: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, ma.MaskedArray, ma.MaskedArray]:
         estimators = [
-            ('knn', neighbors.KNeighborsClassifier(15, weights='distance')),
-            ('rf', RandomForestClassifier(80))
+            ("knn", neighbors.KNeighborsClassifier(15, weights="distance")),
+            ("rf", RandomForestClassifier(n_estimators=80, random_state=self.random_state)),
         ]
         clf = StackingClassifier(estimators=estimators)
-        clf.fit(coor_trans, soil_class)
-        x_min, x_max = coor[:, 0].min() - 1, coor[:, 0].max() + 1
-        y_min, y_max = coor[:, 1].min() - 1, coor[:, 1].max() + 1
-        z_min, z_max = coor[:, 2].min() - 1, coor[:, 2].max() + 1
-        vertexCols = np.arange(x_min, x_max, 1000)
-        vertexRows = np.arange(y_min, y_max, 1000)
-        vertexLays = np.arange(z_max, z_min, -1)
-        cellCols = (vertexCols[1:] + vertexCols[:-1]) / 2
-        cellRows = (vertexRows[1:] + vertexRows[:-1]) / 2
-        cellLays = (vertexLays[1:] + vertexLays[:-1]) / 2
-        nCols = cellCols.shape[0]
-        nRows = cellRows.shape[0]
-        nLays = cellLays.shape[0]
-        litoMatrix = np.zeros([nLays, nRows, nCols])
-        ProbMatrix = np.zeros([nLays, nRows, nCols])
-        lito, ent = self._predict_grid(clf, cellCols, cellRows, cellLays)
-        litoMatrix[:, :, :] = lito
-        ProbMatrix[:, :, :] = ent
-        return cellCols, cellRows, cellLays, litoMatrix, ProbMatrix
+        return self._fit_predict_with_clf(clf, coor, coor_trans, soil_class)
 
-# Example usage
+
+# Example CLI usage
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Unified 3D Geological Voxel Modeling")
     parser.add_argument("--csv", required=True, help="Input CSV file")
     parser.add_argument("--out", required=True, help="Output NetCDF file")
-    parser.add_argument("--method", required=True, choices=["knn", "rf", "svm", "gbc", "nn", "stacked"], help="Modeling method")
+    parser.add_argument(
+        "--method",
+        required=True,
+        choices=["knn", "rf", "svm", "gbc", "nn", "stacked"],
+        help="Modeling method",
+    )
     parser.add_argument("--dist", type=float, default=100, help="Distance scaling factor")
-    parser.add_argument("--n_estimators", type=int, default=100, help="Number of estimators (RF/GBC)")
+    parser.add_argument(
+        "--n_estimators", type=int, default=100, help="Number of estimators (RF/GBC)"
+    )
     parser.add_argument("--gamma", type=float, default=0.5, help="Gamma for SVM")
     parser.add_argument("--alpha", type=float, default=0.01, help="Alpha for NN")
     parser.add_argument("--n_neighbors", type=int, default=15, help="Number of neighbors (KNN)")
-    parser.add_argument("--seabed", type=str, default=None, help="Seabed raster path (for KNN/RF/SVM/GBC)")
+    parser.add_argument("--seabed", type=str, default=None, help="Seabed raster path")
+    parser.add_argument(
+        "--grid-xy", type=float, default=None, help="Optional horizontal grid spacing (m)"
+    )
+    parser.add_argument(
+        "--grid-z", type=float, default=None, help="Optional vertical grid spacing (m)"
+    )
     args = parser.parse_args()
 
     df = pd.read_csv(args.csv)
+    grid_kwargs: dict[str, Any] = {}
+    if args.grid_xy is not None:
+        grid_kwargs["grid_spacing_xy"] = args.grid_xy
+    if args.grid_z is not None:
+        grid_kwargs["grid_spacing_z"] = args.grid_z
 
+    model: BaseVoxelModel
     if args.method == "knn":
-        model = KNNVoxelModel(dist=args.dist, n_neighbors=args.n_neighbors, seabed_raster_path=args.seabed)
-        model.run(df, args.out)
+        model = KNNVoxelModel(
+            dist=args.dist,
+            n_neighbors=args.n_neighbors,
+            seabed_raster_path=args.seabed,
+            **grid_kwargs,
+        )
     elif args.method == "rf":
-        model = RFVoxelModel(dist=args.dist, n_estimators=args.n_estimators, seabed_raster_path=args.seabed)
-        model.run(df, args.out)
+        model = RFVoxelModel(
+            dist=args.dist,
+            n_estimators=args.n_estimators,
+            seabed_raster_path=args.seabed,
+            **grid_kwargs,
+        )
     elif args.method == "svm":
-        model = SVMVoxelModel(dist=args.dist, gamma=args.gamma, seabed_raster_path=args.seabed)
-        model.run(df, args.out)
+        model = SVMVoxelModel(
+            dist=args.dist,
+            gamma=args.gamma,
+            seabed_raster_path=args.seabed,
+            **grid_kwargs,
+        )
     elif args.method == "gbc":
-        model = GBCVoxelModel(dist=args.dist, n_estimators=args.n_estimators, seabed_raster_path=args.seabed)
-        model.run(df, args.out)
+        model = GBCVoxelModel(
+            dist=args.dist,
+            n_estimators=args.n_estimators,
+            seabed_raster_path=args.seabed,
+            **grid_kwargs,
+        )
     elif args.method == "nn":
-        model = NNVoxelModel(dist=args.dist, alpha=args.alpha)
-        model.run(df, args.out)
-    elif args.method == "stacked":
-        model = StackedVoxelModel(dist=args.dist)
+        model = NNVoxelModel(
+            dist=args.dist,
+            alpha=args.alpha,
+            seabed_raster_path=args.seabed,
+            **grid_kwargs,
+        )
+    else:
+        model = StackedVoxelModel(
+            dist=args.dist,
+            seabed_raster_path=args.seabed,
+            **grid_kwargs,
+        )
+
+    with model:
         model.run(df, args.out)

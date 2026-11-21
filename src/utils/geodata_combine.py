@@ -1,133 +1,170 @@
-import pandas as pd
+"""Utilities for combining and separating geotechnical datasets (SPT, CPT, shearbox)."""
+
+from __future__ import annotations
+
+import os
 from collections import defaultdict
-from typing import Dict, List
+from typing import Any
+
+import pandas as pd
+
 
 class GeoDataCombiner:
-    """
-    Utility class for combining geotechnical datasets (SPT, CPT, shearbox, etc.).
-    """
+    """Utility class for combining geotechnical datasets (SPT, CPT, shearbox, etc.)."""
 
     @staticmethod
     def combine_geo_spt_shearbox(
-        spt_geo_comb_csv: str,
-        shb_csv: str,
-        output_csv: str = "sptgeo_comb_tri.csv"
-    ) -> None:
-        """
-        Merge SPT-geo combined data with shearbox data and filter by depth.
-        """
+        spt_geo_comb_csv: str | os.PathLike[str],
+        shb_csv: str | os.PathLike[str],
+        output_csv: str | os.PathLike[str] | None = "sptgeo_comb_tri.csv",
+    ) -> pd.DataFrame:
+        """Merge SPT-geo combined data with shearbox data and filter by depth."""
         spt_geo_comb_df = pd.read_csv(spt_geo_comb_csv)
         shb_data = pd.read_csv(shb_csv)
-        df_comb_w_shearbox = spt_geo_comb_df.merge(shb_data, left_on='Hole ID', right_on='HOLE_ID')
-        df_comb_w_shearbox = df_comb_w_shearbox[
-            (df_comb_w_shearbox['Depth Top'] <= df_comb_w_shearbox['SAMP_TOP']) &
-            (df_comb_w_shearbox['SAMP_TOP'] < df_comb_w_shearbox['Depth Base'])
+        df_comb = spt_geo_comb_df.merge(shb_data, left_on="Hole ID", right_on="HOLE_ID")
+        df_comb = df_comb[
+            (df_comb["Depth Top"] <= df_comb["SAMP_TOP"])
+            & (df_comb["SAMP_TOP"] < df_comb["Depth Base"])
         ]
-        df_comb_w_shearbox.to_csv(output_csv, index=False)
+        if output_csv is not None:
+            df_comb.to_csv(output_csv, index=False)
+        return df_comb
 
     @staticmethod
     def combine_cpt_spt(
-        spt_csv: str,
-        cpt_csv: str,
-        cpt_csv_list: List[str],
-        output_csv: str = "combine_cpt_spt.csv"
-    ) -> None:
-        """
-        Combine SPT and CPT data, calculate average Qc for each SPT interval, and save the combined result.
-        """
+        spt_csv: str | os.PathLike[str],
+        cpt_csv: str | os.PathLike[str],
+        cpt_csv_list: list[str] | None = None,
+        output_csv: str | os.PathLike[str] | None = "combine_cpt_spt.csv",
+    ) -> pd.DataFrame:
+        """Combine SPT and CPT data, compute mean Qc per SPT interval, and save to CSV."""
+        _ = cpt_csv_list  # Retained for backwards-compatible signature
         sptdata = pd.read_csv(spt_csv)
-        sptdata.drop(['BH_Type', 'Report No.', 'Hole ID'], axis=1, inplace=True)
-        sptdata.sort_values(by=['Easting_x', 'Northing_x'], inplace=True)
+        drop_cols = [c for c in ("BH_Type", "Report No.", "Hole ID") if c in sptdata.columns]
+        if drop_cols:
+            sptdata = sptdata.drop(columns=drop_cols)
+        sptdata = sptdata.sort_values(by=["Easting_x", "Northing_x"]).reset_index(drop=True)
+
         cptdata = pd.read_csv(cpt_csv)
-        cptdata.sort_values(by=['Easting', 'Northing'], inplace=True)
-        cpt_elev: Dict = defaultdict(list)
-        l = len(cptdata['Easting'])
-        spt_elev: Dict = defaultdict(list)
-        qc_2_append: Dict = defaultdict(list)
-        spt_df = []
-        for i in range(l):
-            cpt_elev[(cptdata['Easting'][i], cptdata['Northing'][i])].append(cptdata['ElevCPT'][i])
-        seen_intervals: Dict = defaultdict(set)
-        for key in cpt_elev.keys():
-            tmpdf = sptdata[((sptdata['Easting_x']-key[0])**2 + (sptdata['Northing_x']-key[1])**2) <= 12100]
-            spt_df.append(tmpdf)
-            for i, val in tmpdf.iterrows():
-                interval = [val['TopElev_y'], val['BotElev_y']]
-                # NaN-aware dedupe key: None == None, unlike float('nan') != float('nan'),
-                # so this agrees with pandas drop_duplicates (which treats NaNs as equal).
-                interval_key = tuple(None if pd.isna(v) else v for v in interval)
-                if interval_key not in seen_intervals[(val['Easting_x'], val['Northing_x'])]:
-                    seen_intervals[(val['Easting_x'], val['Northing_x'])].add(interval_key)
-                    spt_elev[(val['Easting_x'], val['Northing_x'])].append(interval)
-        for k, value in spt_elev.items():
-            tmpdf = cptdata[((cptdata['Easting'] - k[0]) ** 2 + (cptdata['Northing'] - k[1]) ** 2) <= 12100]
-            for v in value:
-                tmp_av = tmpdf[(v[1] <= tmpdf['ElevCPT']) & (tmpdf['ElevCPT'] <= v[0])]
-                ave_qc = tmp_av['Qc'].mean(axis=0)
-                qc_2_append[k].append(ave_qc)
-        east = [[k[0]] * len(v) for k, v in qc_2_append.items()]
-        north = [[k[1]] * len(v) for k, v in qc_2_append.items()]
-        spt_df = pd.concat(spt_df, sort=False)
-        spt_df = spt_df.drop_duplicates(subset=['Easting_x', 'Northing_x', 'TopElev_y', 'BotElev_y'])
-        spt_df['East'] = [ee for e in east for ee in e]
-        spt_df['North'] = [nn for n in north for nn in n]
-        spt_df['qc'] = [vv for k, v in qc_2_append.items() for vv in v]
-        spt_df.to_csv(output_csv, index=False)
+        cptdata = cptdata.sort_values(by=["Easting", "Northing"]).reset_index(drop=True)
+
+        cpt_elev: dict[tuple[float, float], list[float]] = defaultdict(list)
+        for east, north, elev in zip(
+            cptdata["Easting"], cptdata["Northing"], cptdata["ElevCPT"], strict=True
+        ):
+            cpt_elev[(east, north)].append(elev)
+
+        spt_elev: dict[tuple[float, float], list[list[Any]]] = defaultdict(list)
+        qc_to_append: dict[tuple[float, float], list[float]] = defaultdict(list)
+        seen_intervals: dict[tuple[float, float], set[tuple[Any, Any]]] = defaultdict(set)
+        spt_frames: list[pd.DataFrame] = []
+
+        for key in cpt_elev:
+            dist_sq = (sptdata["Easting_x"] - key[0]) ** 2 + (sptdata["Northing_x"] - key[1]) ** 2
+            tmpdf = sptdata[dist_sq <= 12100]
+            if tmpdf.empty:
+                continue
+            spt_frames.append(tmpdf)
+            for east_x, north_x, top_y, bot_y in zip(
+                tmpdf["Easting_x"],
+                tmpdf["Northing_x"],
+                tmpdf["TopElev_y"],
+                tmpdf["BotElev_y"],
+                strict=True,
+            ):
+                interval = [top_y, bot_y]
+                # NaN-aware dedupe key matching pandas drop_duplicates semantics
+                interval_key = (
+                    None if pd.isna(top_y) else top_y,
+                    None if pd.isna(bot_y) else bot_y,
+                )
+                loc_key = (east_x, north_x)
+                if interval_key not in seen_intervals[loc_key]:
+                    seen_intervals[loc_key].add(interval_key)
+                    spt_elev[loc_key].append(interval)
+
+        if not spt_frames:
+            empty_df = pd.DataFrame(columns=[*sptdata.columns, "East", "North", "qc"])
+            if output_csv is not None:
+                empty_df.to_csv(output_csv, index=False)
+            return empty_df
+
+        for k, intervals in spt_elev.items():
+            dist_sq = (cptdata["Easting"] - k[0]) ** 2 + (cptdata["Northing"] - k[1]) ** 2
+            tmpdf = cptdata[dist_sq <= 12100]
+            for top_y, bot_y in intervals:
+                tmp_av = tmpdf[(bot_y <= tmpdf["ElevCPT"]) & (tmpdf["ElevCPT"] <= top_y)]
+                ave_qc = float(tmp_av["Qc"].mean(axis=0))
+                qc_to_append[k].append(ave_qc)
+
+        spt_df = pd.concat(spt_frames, sort=False)
+        spt_df = spt_df.drop_duplicates(
+            subset=["Easting_x", "Northing_x", "TopElev_y", "BotElev_y"]
+        ).copy()
+
+        # Map each unique (Easting_x, Northing_x, TopElev_y, BotElev_y) to its computed qc
+        qc_lookup: dict[tuple[Any, Any, Any, Any], float] = {}
+        for k, intervals in spt_elev.items():
+            for (top_y, bot_y), qc_val in zip(intervals, qc_to_append[k], strict=True):
+                key_4 = (
+                    k[0],
+                    k[1],
+                    None if pd.isna(top_y) else top_y,
+                    None if pd.isna(bot_y) else bot_y,
+                )
+                qc_lookup[key_4] = qc_val
+
+        spt_df["East"] = spt_df["Easting_x"]
+        spt_df["North"] = spt_df["Northing_x"]
+        spt_df["qc"] = [
+            qc_lookup[
+                (
+                    east_x,
+                    north_x,
+                    None if pd.isna(top_y) else top_y,
+                    None if pd.isna(bot_y) else bot_y,
+                )
+            ]
+            for east_x, north_x, top_y, bot_y in zip(
+                spt_df["Easting_x"],
+                spt_df["Northing_x"],
+                spt_df["TopElev_y"],
+                spt_df["BotElev_y"],
+                strict=True,
+            )
+        ]
+
+        if output_csv is not None:
+            spt_df.to_csv(output_csv, index=False)
+        return spt_df
+
 
 class GeoDataSeparator:
-    """
-    Utility class for separating geotechnical data into Excel files with multiple sheets.
-    """
+    """Utility class for separating geotechnical data into multi-sheet Excel files."""
+
     @staticmethod
     def separate_cpt_sheets(
-        csv_path: str,
+        csv_path: str | os.PathLike[str],
         output_prefix: str = "output_CPT_",
-        group_size: int = 5
-    ) -> None:
-        """
-        Separate CPT data into Excel files, each containing up to group_size sheets.
-        Args:
-            csv_path (str): Path to the input CSV file.
-            output_prefix (str): Prefix for output Excel files.
-            group_size (int): Number of sheets per Excel file.
-        """
+        group_size: int = 5,
+    ) -> list[str]:
+        """Separate CPT data into Excel files, each containing up to ``group_size`` sheets."""
         cptdf = pd.read_csv(csv_path)
-        idx: List[int] = [i for i, val in enumerate(cptdf['Check']) if val == 1]
-        idx.append(len(cptdf['Check']))
-        df_sep = [cptdf.iloc[idx[j]:idx[j+1]].dropna(subset=['STCN_FRES']) for j in range(len(idx)-1)]
+        idx = [i for i, val in enumerate(cptdf["Check"]) if val == 1]
+        idx.append(len(cptdf["Check"]))
+        df_sep = [
+            cptdf.iloc[idx[j] : idx[j + 1]].dropna(subset=["STCN_FRES"])
+            for j in range(len(idx) - 1)
+        ]
+        created_files: list[str] = []
         for k in range(0, len(df_sep), group_size):
-            with pd.ExcelWriter(f'{output_prefix}{k}.xlsx') as writer:
-                for w in range(k, min(k+group_size, len(df_sep))):
-                    df_sep[w].to_excel(writer, sheet_name=f'Sheet_name_{w}')
+            out_path = f"{output_prefix}{k}.xlsx"
+            with pd.ExcelWriter(out_path) as writer:
+                for w in range(k, min(k + group_size, len(df_sep))):
+                    df_sep[w].to_excel(writer, sheet_name=f"Sheet_name_{w}")
+            created_files.append(out_path)
+        return created_files
 
-# Example usage:
+
 if __name__ == "__main__":
-    combiner = GeoDataCombiner()
-    # For geo_spt + shearbox
-    # combiner.combine_geo_spt_shearbox(
-    #     spt_geo_comb_csv="./data/sptgeo_comb.csv",
-    #     shb_csv="./data/Triaxial_Test_Data_V1.csv",
-    #     output_csv="sptgeo_comb_tri.csv"
-    # )
-    # For cpt + spt
-    # combiner.combine_cpt_spt(
-    #     spt_csv="./data/sptgeo_comb.csv",
-    #     cpt_csv="./data/CPT110.csv",
-    #     cpt_csv_list=[
-    #         "./data/trial_cpt_spt_25.csv",
-    #         "./data/trial_cpt_spt_50.csv",
-    #         "./data/trial_cpt_spt_80.csv",
-    #         "./data/trial_cpt_spt_90.csv",
-    #         "./data/trial_cpt_spt_95.csv",
-    #         "./data/trial_cpt_spt_100.csv",
-    #         "./data/trial_cpt_spt_110.csv"
-    #     ],
-    #     output_csv="combine_cpt_spt.csv"
-    # )
-    separator = GeoDataSeparator()
-    # For separating CPT sheets
-    # separator.separate_cpt_sheets(
-    #     csv_path="./data/CPT110.csv",
-    #     output_prefix="output_CPT_",
-    #     group_size=5
-    # )
+    pass

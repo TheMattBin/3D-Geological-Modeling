@@ -1,121 +1,138 @@
+"""Model accuracy and Cohen's kappa comparison by borehole train/test split."""
+
+from __future__ import annotations
+
+import os
+from collections import defaultdict
+from typing import Any
+
 import numpy as np
 import pandas as pd
 from sklearn import neighbors, svm
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.metrics import accuracy_score, cohen_kappa_score
 from sklearn.model_selection import train_test_split
-from collections import defaultdict
-from typing import List, Dict
 
 
-def acc_com_by_bh(delta: float, csv_path: str, models: List[str]) -> Dict[str, Dict[str, float]]:
-    """
-    Compare accuracy of different models for borehole data and return metrics.
-    Args:
-        delta (float): Scaling factor for coordinates.
-        csv_path (str): Path to CSV file.
-        models (List[str]): List of model names to compare (e.g., ['knn', 'svm', 'rf', 'gbc']).
-    Returns:
-        Dict[str, Dict[str, float]]: Dictionary of metrics for each model.
-    """
+def acc_com_by_bh(
+    delta: float,
+    csv_path: str | os.PathLike[str],
+    models: list[str],
+    random_state: int = 40,
+    train_size: float = 0.7,
+) -> dict[str, dict[str, float]]:
+    """Compare accuracy and Cohen's kappa of ML models on borehole-grouped splits."""
     df = pd.read_csv(csv_path)
-    litoPoints = defaultdict(list)
-    for _, values in df.iterrows():
-        wellX, wellY = values.Easting, values.Northing
-        wellXY = [wellX / delta, wellY / delta]
-        litoPoints[values['Location ID']].append(
-            wellXY + [values['Ground Level'] - values['Depth Top'], values['Legend Code']])
-        litoPoints[values['Location ID']].append(
-            wellXY + [values['Ground Level'] - values['Depth Base'], values['Legend Code']])
-        litoLength = (values['Ground Level'] - values['Depth Top']) - (values['Ground Level'] - values['Depth Base'])
-        if litoLength < 1:
-            midPoint = wellXY + [(values['Ground Level'] - values['Depth Top']) - litoLength / 2, values['Legend Code']]
-            litoPoints[values['Location ID']].append(midPoint)
+    lito_points: dict[Any, list[list[float]]] = defaultdict(list)
+    for loc_id, easting, northing, gl, depth_top, depth_base, legend_code in zip(
+        df["Location ID"],
+        df["Easting"],
+        df["Northing"],
+        df["Ground Level"],
+        df["Depth Top"],
+        df["Depth Base"],
+        df["Legend Code"],
+        strict=True,
+    ):
+        well_x, well_y = easting / delta, northing / delta
+        top = gl - depth_top
+        base = gl - depth_base
+        lito_points[loc_id].append([well_x, well_y, top, legend_code])
+        lito_points[loc_id].append([well_x, well_y, base, legend_code])
+        lito_length = top - base
+        if lito_length < 1:
+            lito_points[loc_id].append([well_x, well_y, top - lito_length / 2, legend_code])
         else:
-            npoints = int(litoLength)
+            npoints = int(lito_length)
             for point in range(1, npoints + 1):
-                disPoint = wellXY + [
-                    (values['Ground Level'] - values['Depth Top']) - litoLength * point / (npoints + 1),
-                    values['Legend Code']]
-                litoPoints[values['Location ID']].append(disPoint)
-    data_s = pd.Series(litoPoints)
-    training_data, test_data = [i.to_dict() for i in train_test_split(data_s, train_size=0.7, random_state=40)]
-    X_train, X_test, y_train, y_test = [], [], [], []
-    for val in training_data.values():
-        for v in val:
-            X_train.append(v[:3])
-            y_train.append(v[3])
-    for val in test_data.values():
-        for v in val:
-            X_test.append(v[:3])
-            y_test.append(v[3])
-    X_train, y_train = np.array(X_train), np.array(y_train)
-    X_test, y_test = np.array(X_test), np.array(y_test)
+                z = top - lito_length * point / (npoints + 1)
+                lito_points[loc_id].append([well_x, well_y, z, legend_code])
 
-    results = {}
-    if 'knn' in models:
-        clf_knn = neighbors.KNeighborsClassifier(15, weights='distance')
-        clf_knn.fit(X_train, y_train)
-        results['KNN'] = {
-            'Train Acc': accuracy_score(y_train, clf_knn.predict(X_train)),
-            'Test Acc': accuracy_score(y_test, clf_knn.predict(X_test)),
-            'Kappa (Test)': cohen_kappa_score(y_test, clf_knn.predict(X_test))
-        }
-    if 'svm' in models:
-        clf_svm = svm.SVC(kernel='rbf', probability=True, gamma=0.5, decision_function_shape='ovo')
-        clf_svm.fit(X_train, y_train)
-        results['SVM'] = {
-            'Train Acc': accuracy_score(y_train, clf_svm.predict(X_train)),
-            'Test Acc': accuracy_score(y_test, clf_svm.predict(X_test)),
-            'Kappa (Test)': cohen_kappa_score(y_test, clf_svm.predict(X_test))
-        }
-    if 'rf' in models:
-        clf_rf = RandomForestClassifier(45)
-        clf_rf.fit(X_train, y_train)
-        results['RF'] = {
-            'Train Acc': accuracy_score(y_train, clf_rf.predict(X_train)),
-            'Test Acc': accuracy_score(y_test, clf_rf.predict(X_test)),
-            'Kappa (Test)': cohen_kappa_score(y_test, clf_rf.predict(X_test))
-        }
-    if 'gbc' in models:
-        clf_gbc = GradientBoostingClassifier(n_estimators=440)
-        clf_gbc.fit(X_train, y_train)
-        results['GBC'] = {
-            'Train Acc': accuracy_score(y_train, clf_gbc.predict(X_train)),
-            'Test Acc': accuracy_score(y_test, clf_gbc.predict(X_test)),
-            'Kappa (Test)': cohen_kappa_score(y_test, clf_gbc.predict(X_test))
+    bh_ids = list(lito_points.keys())
+    train_ids, test_ids = train_test_split(bh_ids, train_size=train_size, random_state=random_state)
+
+    train_rows = [pt for bid in train_ids for pt in lito_points[bid]]
+    test_rows = [pt for bid in test_ids for pt in lito_points[bid]]
+    train_arr = np.asarray(train_rows, dtype=float)
+    test_arr = np.asarray(test_rows, dtype=float)
+    x_train, y_train = train_arr[:, :3], train_arr[:, 3]
+    x_test, y_test = test_arr[:, :3], test_arr[:, 3]
+
+    classifiers: dict[str, tuple[str, Any]] = {
+        "knn": ("KNN", neighbors.KNeighborsClassifier(15, weights="distance")),
+        "svm": (
+            "SVM",
+            svm.SVC(
+                kernel="rbf",
+                gamma=0.5,
+                decision_function_shape="ovo",
+                random_state=random_state,
+            ),
+        ),
+        "rf": ("RF", RandomForestClassifier(n_estimators=45, random_state=random_state)),
+        "gbc": (
+            "GBC",
+            GradientBoostingClassifier(n_estimators=440, random_state=random_state),
+        ),
+    }
+
+    results: dict[str, dict[str, float]] = {}
+    for model_name in models:
+        if model_name not in classifiers:
+            continue
+        label, clf = classifiers[model_name]
+        clf.fit(x_train, y_train)
+        train_pred = clf.predict(x_train)
+        test_pred = clf.predict(x_test)
+        results[label] = {
+            "Train Acc": float(accuracy_score(y_train, train_pred)),
+            "Test Acc": float(accuracy_score(y_test, test_pred)),
+            "Kappa (Test)": float(cohen_kappa_score(y_test, test_pred)),
         }
     return results
 
-def print_comparison_table(results_by_delta: Dict[float, Dict[str, Dict[str, float]]], models: List[str]) -> None:
-    """
-    Print a markdown table comparing accuracy and kappa for each model and delta.
-    """
-    headers = ['Delta'] + [f'{model} Train Acc' for model in models] + [f'{model} Test Acc' for model in models] + [f'{model} Kappa (Test)' for model in models]
-    print('| ' + ' | '.join(headers) + ' |')
-    print('|' + '---|' * len(headers))
+
+def _format_metric(metrics: dict[str, float], field: str) -> str:
+    value = metrics.get(field)
+    return f"{value:.3f}" if isinstance(value, (int, float)) else ""
+
+
+def print_comparison_table(
+    results_by_delta: dict[float, dict[str, dict[str, float]]],
+    models: list[str],
+) -> str:
+    """Format and print a Markdown table comparing accuracy and kappa across deltas."""
+    headers = (
+        ["Delta"]
+        + [f"{model} Train Acc" for model in models]
+        + [f"{model} Test Acc" for model in models]
+        + [f"{model} Kappa (Test)" for model in models]
+    )
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "---|" * len(headers),
+    ]
     for delta, res in results_by_delta.items():
         row = [str(delta)]
-        for model in models:
-            key = model.upper() if model != 'rf' else 'RF'
-            row.append(f"{res.get(key, {}).get('Train Acc', ''):.3f}" if key in res else '')
-        for model in models:
-            key = model.upper() if model != 'rf' else 'RF'
-            row.append(f"{res.get(key, {}).get('Test Acc', ''):.3f}" if key in res else '')
-        for model in models:
-            key = model.upper() if model != 'rf' else 'RF'
-            row.append(f"{res.get(key, {}).get('Kappa (Test)', ''):.3f}" if key in res else '')
-        print('| ' + ' | '.join(row) + ' |')
+        for field in ("Train Acc", "Test Acc", "Kappa (Test)"):
+            for model in models:
+                key = model.upper()
+                row.append(_format_metric(res.get(key, {}), field))
+        lines.append("| " + " | ".join(row) + " |")
+    table = "\n".join(lines)
+    print(table)
+    return table
 
-def main():
-    csv_path = 'CentralWater_20211230_comb.csv'
+
+def main() -> None:
+    csv_path = "CentralWater_20211230_comb.csv"
     deltas = [1, 10, 100, 1000, 10000]
-    models = ['knn', 'svm', 'rf', 'gbc']
+    models = ["knn", "svm", "rf", "gbc"]
     results_by_delta = {}
     for delta in deltas:
-        results = acc_com_by_bh(delta, csv_path, models)
-        results_by_delta[delta] = results
+        results_by_delta[delta] = acc_com_by_bh(delta, csv_path, models)
     print_comparison_table(results_by_delta, models)
+
 
 if __name__ == "__main__":
     main()
